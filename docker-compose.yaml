@@ -1,0 +1,209 @@
+# Medalhão SGS/BCB — Airflow 3 (LocalExecutor) + MinIO (Bronze) + Postgres DW (Silver/Gold)
+#
+# Subir do zero:   docker compose up -d --build
+# UI Airflow:      http://localhost:8080   (airflow / airflow)
+# Console MinIO:   http://localhost:9001   (medalhao / medalhao123)
+# DW Postgres:     localhost:5433          (medalhao / medalhao, banco medalhao)
+#
+# Uso local/didático: troque senhas, FERNET_KEY e JWT secret antes de qualquer ambiente compartilhado.
+
+name: medalhao
+
+x-airflow-common: &airflow-common
+  build: .
+  image: medalhao/airflow:${AIRFLOW_VERSION:-3.4.1}
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY:-}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Sao_Paulo
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+    AIRFLOW__CORE__PARALLELISM: 8
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET:-medalhao_jwt_secret_troque}
+    AIRFLOW__API_AUTH__JWT_ISSUER: airflow
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    # Fonte, destinos e alertas do pipeline (lidos por Variable / Connection / env)
+    AIRFLOW_VAR_SGS_BASE_URL: ${SGS_BASE_URL:-https://api.bcb.gov.br/dados/serie}
+    AIRFLOW_CONN_DW_MEDALHAO: '{"conn_type": "postgres", "host": "dw", "port": 5432, "login": "${DW_USER:-medalhao}", "password": "${DW_PASSWORD:-medalhao}", "schema": "${DW_DB:-medalhao}"}'
+    AIRFLOW_CONN_MINIO_S3: '{"conn_type": "aws", "login": "${MINIO_ROOT_USER:-medalhao}", "password": "${MINIO_ROOT_PASSWORD:-medalhao123}", "extra": {"endpoint_url": "http://minio:9000", "region_name": "us-east-1", "config_kwargs": {"s3": {"addressing_style": "path"}}}}'
+    BRONZE_BUCKET: ${BRONZE_BUCKET:-medalhao-bronze}
+    INICIO_HISTORICO: ${INICIO_HISTORICO:-2016-01-01}
+    ALERTA_WEBHOOK_URL: ${ALERTA_WEBHOOK_URL:-}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./plugins:/opt/airflow/plugins
+    - ./logs:/opt/airflow/logs
+    - ./tests:/opt/airflow/tests
+    - ./scripts:/opt/airflow/scripts
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+    dw:
+      condition: service_healthy
+    minio:
+      condition: service_started
+
+services:
+  # ------------------------------------------------------------------ infraestrutura
+  postgres:  # metadata DB do Airflow
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  dw:  # Silver + Gold + auditoria (separado do metadata DB, como em produção)
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${DW_USER:-medalhao}
+      POSTGRES_PASSWORD: ${DW_PASSWORD:-medalhao}
+      POSTGRES_DB: ${DW_DB:-medalhao}
+    ports:
+      - "${DW_PORT:-5433}:5432"
+    volumes:
+      - dw-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DW_USER:-medalhao} -d ${DW_DB:-medalhao}"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  minio:  # Bronze (object storage S3)
+    # A MinIO deixou de publicar a imagem community (minio/minio) em out/2025.
+    # Esta é a build gratuita da Chainguard, compilada do código-fonte oficial (só tag latest).
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
+    command: ["server", "/data", "--console-address", ":9001"]
+    # Imagem distroless roda como nonroot; root aqui só para escrever no volume nomeado (uso local).
+    user: "0:0"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-medalhao}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-medalhao123}
+    ports:
+      - "9000:9000"  # API S3
+      - "9001:9001"  # console (navegador de objetos)
+    volumes:
+      - minio-data:/data
+    restart: always
+
+  # ------------------------------------------------------------------ airflow core
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:  # com LocalExecutor as tasks rodam aqui
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-apiserver:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:  # executa os callbacks assíncronos dos Deadline Alerts
+    <<: *airflow-common
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type TriggererJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ------------------------------------------------------------------ setup e utilitários
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        mkdir -v -p /opt/airflow/{logs,dags,plugins}
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs
+        # Migra o metadata DB e cria o usuário admin (variáveis _AIRFLOW_* abaixo)
+        /entrypoint airflow version
+        # Pool: no máximo 2 chamadas simultâneas à API do BCB
+        airflow pools set bcb_api 2 "Limita chamadas simultaneas a API SGS do BCB"
+        # Bucket da Bronze com versionamento
+        python /opt/airflow/scripts/preparar_bucket.py
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-medalhao}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-medalhao123}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./plugins:/opt/airflow/plugins
+      - ./logs:/opt/airflow/logs
+        - ./scripts:/opt/airflow/scripts
+    user: "0:0"
+
+  airflow-cli:  # docker compose run --rm airflow-cli <comando>   (ex.: pytest)
+    <<: *airflow-common
+    profiles: ["debug"]
+    working_dir: /opt/airflow
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command: ["bash", "-c", "airflow"]
+
+volumes:
+  airflow-db:
+  dw-data:
+  minio-data:

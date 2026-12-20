@@ -1,0 +1,5 @@
+# Dependências de runtime das DAGs. As versões vêm do arquivo de constraints do Airflow (ver Dockerfile).
+apache-airflow-providers-amazon      # S3Hook -> MinIO (Bronze)
+apache-airflow-providers-postgres    # PostgresHook -> DW (Silver/Gold)
+apache-airflow-providers-common-sql  # SQLColumnCheckOperator / SQLTableCheckOperator (quality gate)
+requests
