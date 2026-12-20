@@ -187,11 +187,6 @@ services:
       _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-medalhao}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-medalhao123}
-    volumes:
-      - ./dags:/opt/airflow/dags
-      - ./plugins:/opt/airflow/plugins
-      - ./logs:/opt/airflow/logs
-        - ./scripts:/opt/airflow/scripts
     user: "0:0"
 
   airflow-cli:  # docker compose run --rm airflow-cli <comando>   (ex.: pytest)
