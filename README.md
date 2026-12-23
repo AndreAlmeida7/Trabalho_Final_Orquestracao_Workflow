@@ -6,7 +6,7 @@ deduplica os dados e calcula indicadores prontos para consumo (Selic, CDI, IPCA,
 Orquestrado pelo Apache Airflow 3 e rodando inteiro em Docker.
 
 **Autor:** André Almeida  
-**Vídeo (pitch):** _inserir o link aqui_ (ver [Vídeo de apresentação](#vídeo-de-apresentação))
+**Vídeo (pitch):** https://youtu.be/QSG7Sk9LMuU
 
 ---
 
@@ -380,6 +380,6 @@ docker compose run --rm airflow-cli bash -c "pytest -q -p no:cacheprovider tests
 
 ## Vídeo de apresentação
 
-- **Link:** _inserir o link aqui_
-- **Acesso:** _descrever como acessar (ex.: YouTube não listado,)_
+- **Link:** https://youtu.be/QSG7Sk9LMuU
+- **Acesso:** YouTube não listado; qualquer pessoa com o link pode assistir, sem login.
 - **Duração:** 5 a 10 minutos: problema, arquitetura, pipeline rodando e decisões técnicas.
